@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Avoid producing a native apphost .exe — Windows Defender locks it during build.
+         We always invoke via  dotnet <assembly.dll>  so we don't need it. -->
+    <UseAppHost>false</UseAppHost>
+    <!-- Use a non-standard base output path to avoid file-lock collisions with any
+         previously running benchmark/server process. -->
+    <BaseOutputPath>bin2</BaseOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" Version="0.15.8" />
+    <PackageReference Include="MessagePack" Version="2.5.198" />
+    <PackageReference Include="Nerdbank.Streams" Version="2.13.16" />
+    <PackageReference Include="SharedMemory" Version="2.3.2" />
+    <PackageReference Include="StreamJsonRpc" Version="2.24.84" />
+  </ItemGroup>
+
+</Project>

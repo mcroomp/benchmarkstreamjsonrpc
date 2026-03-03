@@ -52,3 +52,12 @@ CodeCoverage/
 *.VisualState.xml
 TestResult.xml
 nunit-*.xml
+
+# BenchmarkDotNet output
+BenchmarkDotNet.Artifacts/
+
+# Claude Code local settings
+.claude/
+
+# Temporary scripts
+killpid.bat
