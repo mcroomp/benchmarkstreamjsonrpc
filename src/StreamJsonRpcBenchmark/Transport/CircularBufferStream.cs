@@ -43,7 +43,10 @@ internal sealed class CircularBufferStream : Stream
 
     // ── Write ────────────────────────────────────────────────────────────────
 
-    public override void Write(byte[] buffer, int offset, int count)
+    public override void Write(byte[] buffer, int offset, int count) =>
+        WriteCore(buffer, offset, count, CancellationToken.None);
+
+    private void WriteCore(byte[] buffer, int offset, int count, CancellationToken ct)
     {
         if (!CanWrite) throw new NotSupportedException();
         int remaining = count;
@@ -56,7 +59,10 @@ internal sealed class CircularBufferStream : Stream
             {
                 BitConverter.TryWriteBytes(node.AsSpan(0, HeaderBytes), chunk);
                 buffer.AsSpan(offset, chunk).CopyTo(node.AsSpan(HeaderBytes));
-                _buffer.Write(node, 0, Timeout.Infinite);
+                // Poll with a short timeout so we can respect cancellation rather
+                // than blocking forever if the other side has gone away.
+                while (_buffer.Write(node, 0, 250) == 0)
+                    ct.ThrowIfCancellationRequested();
             }
             finally
             {
@@ -68,21 +74,24 @@ internal sealed class CircularBufferStream : Stream
     }
 
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-        Task.Run(() => Write(buffer, offset, count), ct);
+        Task.Run(() => WriteCore(buffer, offset, count, ct), ct);
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken ct = default)
     {
         // Avoid a copy when the underlying memory is array-backed.
         if (MemoryMarshal.TryGetArray(buffer, out ArraySegment<byte> seg))
-            return new ValueTask(Task.Run(() => Write(seg.Array!, seg.Offset, seg.Count), ct));
+            return new ValueTask(Task.Run(() => WriteCore(seg.Array!, seg.Offset, seg.Count, ct), ct));
 
         var copy = buffer.ToArray();
-        return new ValueTask(Task.Run(() => Write(copy, 0, copy.Length), ct));
+        return new ValueTask(Task.Run(() => WriteCore(copy, 0, copy.Length, ct), ct));
     }
 
     // ── Read ─────────────────────────────────────────────────────────────────
 
-    public override int Read(byte[] buffer, int offset, int count)
+    public override int Read(byte[] buffer, int offset, int count) =>
+        ReadCore(buffer, offset, count, CancellationToken.None);
+
+    private int ReadCore(byte[] buffer, int offset, int count, CancellationToken ct)
     {
         if (!CanRead) throw new NotSupportedException();
 
@@ -97,11 +106,16 @@ internal sealed class CircularBufferStream : Stream
         }
 
         // Pull the next node. We rent a buffer at least as large as a full node.
+        // Poll with a short timeout so we can respect cancellation rather than
+        // blocking forever if the other side has gone away.
         int nodeCapacity = _buffer.NodeBufferSize;
         var node = ArrayPool<byte>.Shared.Rent(nodeCapacity);
         try
         {
-            int nodeLen = _buffer.Read(node, 0, Timeout.Infinite);
+            int nodeLen;
+            while ((nodeLen = _buffer.Read(node, 0, 250)) == 0)
+                ct.ThrowIfCancellationRequested();
+
             if (nodeLen < HeaderBytes) return 0; // should not happen
 
             int dataLen = BitConverter.ToInt32(node, 0);
@@ -129,19 +143,19 @@ internal sealed class CircularBufferStream : Stream
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
-        Task.Run(() => Read(buffer, offset, count), ct);
+        Task.Run(() => ReadCore(buffer, offset, count, ct), ct);
 
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
     {
         if (MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)buffer, out ArraySegment<byte> seg))
-            return new ValueTask<int>(Task.Run(() => Read(seg.Array!, seg.Offset, seg.Count), ct));
+            return new ValueTask<int>(Task.Run(() => ReadCore(seg.Array!, seg.Offset, seg.Count, ct), ct));
 
         return new ValueTask<int>(Task.Run(() =>
         {
             var tmp = ArrayPool<byte>.Shared.Rent(buffer.Length);
             try
             {
-                int read = Read(tmp, 0, buffer.Length);
+                int read = ReadCore(tmp, 0, buffer.Length, ct);
                 tmp.AsMemory(0, read).CopyTo(buffer);
                 return read;
             }

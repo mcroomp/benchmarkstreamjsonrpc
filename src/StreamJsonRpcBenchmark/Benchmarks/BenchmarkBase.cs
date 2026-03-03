@@ -86,7 +86,13 @@ public abstract class BenchmarkBase
         }
         if (_mxStream is not null)
         {
-            await _mxStream.DisposeAsync();
+            // The MuxStream close handshake goes over the transport. If the server has
+            // already torn down its side (shared-memory transport), the underlying
+            // CircularBufferStream read will never get a close frame. Cap the wait so
+            // cleanup never hangs indefinitely.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await _mxStream.DisposeAsync().AsTask().WaitAsync(cts.Token); }
+            catch { /* timeout or transport error during shutdown – proceed to kill */ }
             _mxStream = null;
         }
         if (_serverProcess is not null && !_serverProcess.HasExited)
