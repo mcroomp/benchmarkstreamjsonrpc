@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Pipelines;
 using BenchmarkDotNet.Attributes;
 using Nerdbank.Streams;
 using StreamJsonRpc;
@@ -8,55 +9,74 @@ namespace StreamJsonRpcBenchmark.Benchmarks;
 
 /// <summary>
 /// Shared setup/teardown logic: spawns a child server process over the chosen transport,
-/// establishes MultiplexingStream + JsonRpc with MessagePack, and exposes a typed proxy.
+/// establishes the RPC stack, and exposes a typed proxy.
+///
+/// SharedMemory / NamedPipe / SharedMemoryMux:
+///   Transport Stream → MultiplexingStream → Channel (IDuplexPipe)
+///   → LengthHeaderMessageHandler → JsonRpc
+///
+/// SharedMemoryDirect:
+///   SpscDuplexPipe (IDuplexPipe) → LengthHeaderMessageHandler → JsonRpc
+///   (MultiplexingStream bypassed; Stream/PipeReader RPC args not supported.)
 /// </summary>
 public abstract class BenchmarkBase
 {
-    private Process? _serverProcess;
-    private MultiplexingStream? _mxStream;
-    private JsonRpc? _rpc;
+    private Process?               _serverProcess;
+    private MultiplexingStream?    _mxStream;
+    private IDuplexPipe?           _directPipe;
+    private JsonRpc?               _rpc;
 
     protected IBenchmarkService Proxy { get; private set; } = null!;
 
     /// <summary>
     /// Pre-negotiated MultiplexingStream channel for the seeded-channel benchmark.
-    /// Offered by the client in SetupAsync; accepted by the server in ServerMode.
+    /// Null for SharedMemoryDirect (MultiplexingStream is not used).
     /// </summary>
     protected MultiplexingStream.Channel? SeededChannel { get; private set; }
 
-    // Subclasses declare [Params] for Transport.
     public abstract TransportKind Transport { get; set; }
 
     protected async Task SetupAsync()
     {
         var connectionName = $"sjrpc-{Guid.NewGuid():N}";
 
-        // BenchmarkDotNet runs benchmarks inside a child process launched as:
-        //   dotnet <rebuilt-assembly.dll> --anonymousPipes ...
-        // So Environment.ProcessPath is dotnet.exe, not our exe. Spawning with that
-        // filename causes .NET to look for a CLI tool named "server", which fails.
-        // Always use  dotnet <assembly.dll>  so it works from both dotnet-run and
-        // self-contained invocations.
         var assemblyPath = typeof(BenchmarkBase).Assembly.Location;
-
         _serverProcess = new Process
         {
             StartInfo = new ProcessStartInfo
             {
-                FileName = "dotnet",
-                Arguments = $"\"{assemblyPath}\" server {Transport} {connectionName}",
+                FileName             = "dotnet",
+                Arguments            = $"\"{assemblyPath}\" server {Transport} {connectionName}",
                 RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
+                UseShellExecute      = false,
+                CreateNoWindow       = true,
             }
         };
         _serverProcess.Start();
 
+        if (Transport == TransportKind.SharedMemoryDirect)
+        {
+            // Direct IDuplexPipe path — no MultiplexingStream, no seeded channel.
+            _directPipe = await SharedMemoryTransport.ConnectClientDuplexPipeAsync(
+                connectionName, _serverProcess);
+
+            var formatter = new MessagePackFormatter();
+            // MultiplexingStream is not available; pipe-transfer RPC args are unsupported
+            // on this transport (fine for BasicBenchmarks which only use plain structs).
+
+            _rpc = new JsonRpc(new LengthHeaderMessageHandler(_directPipe, formatter));
+            _rpc.StartListening();
+            Proxy = _rpc.Attach<IBenchmarkService>();
+            return;
+        }
+
+        // ── Stream-based transports (NamedPipe, SharedMemory, SharedMemoryMux) ─
         Stream transportStream = Transport switch
         {
-            TransportKind.NamedPipe => await NamedPipeTransport.ConnectClientAsync(connectionName, _serverProcess),
-            TransportKind.SharedMemory => await SharedMemoryTransport.ConnectClientAsync(connectionName, _serverProcess),
-            _ => throw new ArgumentOutOfRangeException()
+            TransportKind.NamedPipe       => await NamedPipeTransport.ConnectClientAsync(connectionName, _serverProcess),
+            TransportKind.SharedMemory    => await SharedMemoryTransport.ConnectClientAsync(connectionName, _serverProcess),
+            TransportKind.SharedMemoryMux => await SharedMemoryTransport.ConnectClientMuxStreamAsync(connectionName, _serverProcess),
+            _                             => throw new ArgumentOutOfRangeException()
         };
 
         _mxStream = await MultiplexingStream.CreateAsync(
@@ -64,16 +84,13 @@ public abstract class BenchmarkBase
             new MultiplexingStream.Options { ProtocolMajorVersion = 3 });
 
         var channel = await _mxStream.OfferChannelAsync("rpc");
-
-        // Offer the seeded-data channel that the server's BenchmarkServiceImpl will accept.
         SeededChannel = await _mxStream.OfferChannelAsync("seeded-data");
 
-        var formatter = new MessagePackFormatter();
-        formatter.MultiplexingStream = _mxStream;
+        var mxFormatter = new MessagePackFormatter();
+        mxFormatter.MultiplexingStream = _mxStream;
 
-        _rpc = new JsonRpc(new LengthHeaderMessageHandler(channel, formatter));
+        _rpc = new JsonRpc(new LengthHeaderMessageHandler(channel, mxFormatter));
         _rpc.StartListening();
-
         Proxy = _rpc.Attach<IBenchmarkService>();
     }
 
@@ -84,17 +101,21 @@ public abstract class BenchmarkBase
             _rpc.Dispose();
             _rpc = null;
         }
+
+        if (_directPipe is IDisposable disposablePipe)
+        {
+            disposablePipe.Dispose();
+            _directPipe = null;
+        }
+
         if (_mxStream is not null)
         {
-            // The MuxStream close handshake goes over the transport. If the server has
-            // already torn down its side (shared-memory transport), the underlying
-            // CircularBufferStream read will never get a close frame. Cap the wait so
-            // cleanup never hangs indefinitely.
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             try { await _mxStream.DisposeAsync().AsTask().WaitAsync(cts.Token); }
-            catch { /* timeout or transport error during shutdown – proceed to kill */ }
+            catch { /* timeout or transport error during shutdown */ }
             _mxStream = null;
         }
+
         if (_serverProcess is not null && !_serverProcess.HasExited)
         {
             _serverProcess.Kill();

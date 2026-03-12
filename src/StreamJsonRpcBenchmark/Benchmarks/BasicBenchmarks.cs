@@ -13,7 +13,7 @@ namespace StreamJsonRpcBenchmark.Benchmarks;
 [MinIterationCount(20), MaxIterationCount(100)]
 public class BasicBenchmarks : BenchmarkBase
 {
-    [Params(TransportKind.NamedPipe, TransportKind.SharedMemory)]
+    [Params(TransportKind.NamedPipe, TransportKind.SharedMemory, TransportKind.SharedMemoryDirect, TransportKind.SharedMemoryMux)]
     public override TransportKind Transport { get; set; }
 
     private static readonly SampleRequest _request = new()

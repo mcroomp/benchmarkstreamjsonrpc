@@ -17,7 +17,7 @@ namespace StreamJsonRpcBenchmark.Benchmarks;
 [MinIterationCount(10), MaxIterationCount(50)]
 public class StreamBenchmarks : BenchmarkBase
 {
-    [Params(TransportKind.NamedPipe, TransportKind.SharedMemory)]
+    [Params(TransportKind.NamedPipe, TransportKind.SharedMemory, TransportKind.SharedMemoryMux)]
     public override TransportKind Transport { get; set; }
 
     /// <summary>Payload size in bytes.</summary>

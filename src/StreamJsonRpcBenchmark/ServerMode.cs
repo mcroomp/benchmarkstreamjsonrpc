@@ -8,40 +8,51 @@ public static class ServerMode
 {
     /// <summary>
     /// Entry point when the process is spawned as the RPC server child.
-    /// Usage: server &lt;namedpipe|sharedmemory&gt; &lt;connection-name&gt;
+    /// Usage: server &lt;namedpipe|sharedmemory|sharedmemorydirect&gt; &lt;connection-name&gt;
     /// </summary>
     public static async Task RunAsync(TransportKind transport, string name)
     {
-        // Redirect Console.In/Out so accidental writes don't corrupt any binary protocol
-        // that runs over stdout (named pipe uses its own handle, but be defensive).
         Console.SetIn(TextReader.Null);
         Console.SetOut(TextWriter.Null);
 
+        if (transport == TransportKind.SharedMemoryDirect)
+        {
+            // Direct IDuplexPipe path — no MultiplexingStream.
+            using var pipe = (IDisposable)SharedMemoryTransport.CreateServerDuplexPipe(name);
+            var duplexPipe = (System.IO.Pipelines.IDuplexPipe)pipe;
+
+            var formatter = new MessagePackFormatter();
+            var handler   = new LengthHeaderMessageHandler(duplexPipe, formatter);
+            var rpc       = new JsonRpc(handler);
+            rpc.AddLocalRpcTarget(new BenchmarkServiceImpl());
+            rpc.StartListening();
+            await rpc.Completion;
+            return;
+        }
+
+        // ── Stream-based transports ────────────────────────────────────────────
         Stream transportStream = transport switch
         {
-            TransportKind.NamedPipe => await NamedPipeTransport.ConnectServerAsync(name),
-            TransportKind.SharedMemory => SharedMemoryTransport.CreateServerStream(name),
-            _ => throw new ArgumentOutOfRangeException(nameof(transport))
+            TransportKind.NamedPipe       => await NamedPipeTransport.ConnectServerAsync(name),
+            TransportKind.SharedMemory    => SharedMemoryTransport.CreateServerStream(name),
+            TransportKind.SharedMemoryMux => SharedMemoryTransport.CreateServerMuxStream(name),
+            _                             => throw new ArgumentOutOfRangeException(nameof(transport))
         };
 
         await using var mxStream = await MultiplexingStream.CreateAsync(
             transportStream,
             new MultiplexingStream.Options { ProtocolMajorVersion = 3 });
 
-        var channel = await mxStream.AcceptChannelAsync("rpc");
-
-        // Accept the pre-negotiated data channel used by EchoWithSeededChannelAsync.
+        var channel       = await mxStream.AcceptChannelAsync("rpc");
         var seededChannel = await mxStream.AcceptChannelAsync("seeded-data");
 
-        var formatter = new MessagePackFormatter();
-        formatter.MultiplexingStream = mxStream;
+        var mxFormatter = new MessagePackFormatter();
+        mxFormatter.MultiplexingStream = mxStream;
 
-        var handler = new LengthHeaderMessageHandler(channel, formatter);
-        var rpc = new JsonRpc(handler);
-        rpc.AddLocalRpcTarget(new BenchmarkServiceImpl(seededChannel));
-        rpc.StartListening();
-
-        // Run until the client disconnects.
-        await rpc.Completion;
+        var mxHandler = new LengthHeaderMessageHandler(channel, mxFormatter);
+        var mxRpc     = new JsonRpc(mxHandler);
+        mxRpc.AddLocalRpcTarget(new BenchmarkServiceImpl(seededChannel));
+        mxRpc.StartListening();
+        await mxRpc.Completion;
     }
 }
